@@ -22,3 +22,18 @@ output/
 # Generated transaction datasets (keep local)
 data/samples/transactions_1000000.jsonl
 data/samples/transactions_100_backup.jsonl
+
+# Local backups and pre-change snapshots
+*.bak
+*.backup*
+*.pre_*
+
+# Timestamped analytics output
+analytics/consolidated/output_*/
+
+# Python cache
+__pycache__/
+
+# Generated analysis and test artifacts
+graphify-out/
+.pytest_cache/

@@ -1,0 +1,148 @@
+# PROJECT PROGRESS TRACKER
+
+**Project:** Real-Time Financial Intelligence & Anomaly Investigation Platform
+**Started:** 2026-11-03
+**Mode:** Autonomous overnight execution
+
+---
+
+## Phase 1: Complete Audit and Data Integrity
+
+| Task | Status | Notes |
+|------|--------|-------|
+| Project directory confirmation | COMPLETED | Directory exists |
+| Git status inspection | COMPLETED | 4 commits, 6 untracked files |
+| HDFS health check | COMPLETED | NN/DN/SNN running, 550 blocks, 0 corrupt |
+| Source dataset verification | COMPLETED | 1M records, 0 dupes, 0 nulls, perfect schema |
+| HDFS Bronze/Silver/Quarantine audit | COMPLETED | Bronze: 1M+4, Silver: 1M+3, Quarantine: 1 |
+| Checkpoint integrity | COMPLETED | 5 batches, offsets intact, ID: d8bb6610-... |
+| Analytics reconciliation | COMPLETED | All counts match: 1M, 25.075B INR, city dist |
+| Under-replicated block investigation | COMPLETED | 89 blocks in /tmp/yarn staging, target=10, 1 DN |
+| Audit report generation | COMPLETED | AUDIT_REPORT.md created |
+
+---
+
+## Phase 2: Data Engineering Pipeline
+
+| Task | Status | Notes |
+|------|--------|-------|
+| Producer hardening | COMPLETED | Created transaction_producer.py with schema validation, reliable publishing (acks=all, retries=3, max_in_flight=1), graceful shutdown, structured logging. NOTE: enable_idempotence was removed — kafka-python 2.0.2 rejects it as unrecognized config. Producer is NOT idempotent. |
+| Kafka configuration verification | COMPLETED | Topic transactions-million exists: 3 partitions, replication=1, ISR healthy |
+| Spark pipeline hardening | COMPLETED | Created transaction_stream_hardened.py with schema validation, Bronze/Silver/Quarantine separation, checkpoint recovery, idempotent writes, metrics |
+| HDFS storage structure | COMPLETED | Bronze/Silver/Quarantine/Analytics/Checkpoint structure verified consistent |
+| Producer verification | COMPLETED | Produced 110 messages to isolated test topics, verified via console consumer, sent=110 failed=0 |
+| Streaming verification | COMPLETED | Processed 100/100 messages from transactions-e2e-test: 100 valid→Silver, 0 invalid→Quarantine, Bronze/Silver/Quarantine separation working |
+| Kafka connector classpath fix | COMPLETED | Required spark-sql-kafka + spark-token-provider-kafka + kafka-clients + commons-pool2 + lz4-java + slf4j jars |
+| Previous test isolation review | COMPLETED | Previous test used: topic=transactions-e2e-test (1 partition), HDFS=e2e_test/{bronze,silver,quarantine}/transactions/batch_id=2, checkpoint=e2e_test/checkpoint. The e2e_test directory PREDATES this test (batch_id=1 from 2026-10-19 19:17). Not disposable. |
+| Event ID reconciliation | COMPLETED | 100 topic event IDs vs 100 silver event IDs: 0 missing, 0 extra. Verified byte-for-byte. |
+| Producer idempotence claim | CORRECTED | Removed from code and progress tracker. kafka-python 2.0.2 rejects enable_idempotence. Producer is NOT idempotent. |
+| Isolated test (2nd run) | COMPLETED | topic=transactions-iso-20261104-140831 (3 partitions), HDFS=iso_test_20261104-140831, checkpoint=iso_test_20261104-140831/checkpoint. All new. 10 records: 5 valid→Silver, 5 invalid→Quarantine. 0 missing, 0 extra. Error reasons verified correct. |
+
+---
+
+## Phase 3: Analytics and Anomaly Detection
+
+| Task | Status | Notes |
+|------|--------|-------|
+| Analytics consolidation | COMPLETED | `analytics/consolidated/runner.py` (AnalyticsRunner) + `anomaly_rules.py` (3 rules, pure-Python, unit-tested). Verified end-to-end against production Silver. |
+| Anomaly detection completion | COMPLETED | Three rules: HIGH_VALUE_TRANSACTION (>=45000), HIGH_CUSTOMER_ACTIVITY (>=68), CUSTOMER_RELATIVE_HIGH_AMOUNT (>=20 history, >mean+2*stddev). |
+| Anomaly-count discrepancy resolved | COMPLETED | 181 vs 12,658 = **customer grain vs transaction grain** for HIGH_CUSTOMER_ACTIVITY. Both correct; see below. |
+| Dashboard freshness verified | COMPLETED | `export_dashboard_data.py` reproduces the on-disk `dashboard.json` byte-for-byte (except generated_at). Current and correct for the anomalies_v3 source. |
+
+### Anomaly-count discrepancy (181 vs 12,658) — root cause
+
+Two different implementations, both correct, both on the **same 1M-record Silver dataset** (`batch_id=0`):
+
+| Source | File | HDFS path | Grain | HIGH_CUSTOMER_ACTIVITY |
+|--------|------|-----------|-------|------------------------|
+| Production (dashboard) | `analytics/anomaly_detection.py` (v3) | `.../analytics/anomalies_v3/high_activity_customers` | **customer** | **181** |
+| Consolidated runner | `analytics/consolidated/runner.py` | (local /tmp validation only) | **transaction** | **12,658** |
+
+- `anomalies_v3/high_activity_customers` stores `{customer_id, transaction_count, total_amount, anomaly_type}` — **one row per customer**. 181 distinct customers have >= 68 transactions.
+- The consolidated runner's `HIGH_CUSTOMER_ACTIVITY` joins the high-activity customer set back to the transactions DataFrame and flags **every transaction belonging to those customers** — one row per transaction. 181 customers × ~70 txns each = 12,658 transaction rows.
+- Independent Spark reconciliation confirms both: `distinct_customers_ge_68=181` and `transactions_of_high_activity_customers=12658`.
+- The other two rules are grain-consistent across both implementations: `high_value_transactions=100850`, `customer_relative_high_amounts=1260`.
+- **The dashboard JSON is NOT stale.** Its 181 is the customer-grain count from `anomalies_v3`, which is what `export_dashboard_data.py` reads. The consolidated runner's 12,658 is a different (transaction-grain) representation of the same rule.
+
+### Consolidated runner verification
+
+- Input: `hdfs://localhost:9000/financial-intelligence/million_run/silver/transactions/batch_id=0` (1,000,000 records, 0 dupes, total ₹25,075,983,593.78 — confirmed complete).
+- Output: `hdfs://localhost:9000/financial-intelligence/million_run/analytics/consolidated_stable_20261105` (production write)
+- Results: `high_value_transactions=100850`, `high_activity_customers=12658`, `customer_relative_high_amounts=1260`, `total_flagged=114768`.
+- Unit tests: `analytics/consolidated/test_anomaly_rules.py` — **32 passed**.
+- CLI flags added: `--no-write` to skip Parquet/JSON writes for validation runs; `--validate-only` for input validation only.
+- **Bug fixed**: `write_outputs()` was using a non-working Spark JVM API call. Replaced with `hdfs dfs` subprocess commands and Spark DataFrameWriter for Parquet. The fix enables reliable Hadoop output writes.
+
+---
+
+## Phase 4: Backend and API
+
+| Task | Status | Notes |
+|------|--------|-------|
+| API layer completion | NOT STARTED | |
+
+---
+
+## Phase 5: Full-Stack Dashboard
+
+| Task | Status | Notes |
+|------|--------|-------|
+| Dashboard screens | NOT STARTED | |
+
+---
+
+## Phase 6: Testing and Reliability
+| Task | Status | Notes |
+|------|--------|-------|
+| Unit and regression tests | COMPLETED | 133 tests passed in the latest verified run. |
+| Live integration tests | NOT STARTED | No new live Kafka/Spark/HDFS integration run in that test result. |
+| Producer unit tests | NOT STARTED | No dedicated producer unit-test suite identified. |
+| Failure/restart validation | PARTIALLY COMPLETED | Resume and commit-marker validation are covered by tests; additional live scenarios remain. |
+
+Latest verified test command:
+
+`/home/yash/spark311env/bin/python3 -m pytest streaming/test_hardened_stream.py streaming/test_stream_hardened.py streaming/test_transaction_stream_batch.py analytics/consolidated/ -v`
+
+Latest result: **133 passed**. This was a unit/regression test run, not a live integration test.
+
+## Phase 7: Monitoring and Observability
+
+| Task | Status | Notes |
+|------|--------|-------|
+| Monitoring setup | NOT STARTED | |
+
+---
+
+## Phase 8: Deployment Readiness
+
+| Task | Status | Notes |
+|------|--------|-------|
+| Docker/Compose | NOT STARTED | |
+
+---
+
+## Phase 9: Professional Documentation
+
+| Task | Status | Notes |
+|------|--------|-------|
+| README.md | NOT STARTED | |
+| Architecture docs | NOT STARTED | |
+
+---
+
+## Phase 10: Final End-to-End Validation
+
+| Task | Status | Notes |
+|------|--------|-------|
+| E2E test stream | NOT STARTED | |
+
+---
+
+## Data Preservation Confirmations
+
+| Item | Status |
+|------|--------|
+| Spark checkpoint preserved | CONFIRMED |
+| HDFS backup preserved | CONFIRMED |
+| Million-record dataset preserved | CONFIRMED |
+| Bronze/Silver/Quarantine preserved | CONFIRMED |

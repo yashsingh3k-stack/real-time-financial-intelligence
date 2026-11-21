@@ -1,0 +1,84 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "FinancialTransaction",
+  "description": "Schema for financial transaction events in the Real-Time Financial Intelligence Platform",
+  "type": "object",
+  "required": [
+    "event_id",
+    "transaction_id",
+    "customer_id",
+    "event_time",
+    "ingested_at",
+    "amount",
+    "currency",
+    "merchant_category",
+    "city",
+    "channel",
+    "device_id",
+    "transaction_type"
+  ],
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Unique event identifier (UUID v4)"
+    },
+    "transaction_id": {
+      "type": "string",
+      "pattern": "^txn-\\d{9}$",
+      "description": "Sequential transaction identifier"
+    },
+    "customer_id": {
+      "type": "string",
+      "pattern": "^cust-\\d{5}$",
+      "description": "Customer identifier (cust-00001 to cust-20000)"
+    },
+    "event_time": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Event occurrence timestamp (ISO 8601 UTC)"
+    },
+    "ingested_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Ingestion timestamp (ISO 8601 UTC)"
+    },
+    "amount": {
+      "type": "number",
+      "minimum": 100,
+      "maximum": 50000,
+      "description": "Transaction amount in INR"
+    },
+    "currency": {
+      "type": "string",
+      "enum": ["INR"],
+      "description": "Transaction currency (Indian Rupee)"
+    },
+    "merchant_category": {
+      "type": "string",
+      "enum": ["groceries", "electronics", "fuel", "travel", "restaurants"],
+      "description": "Merchant category"
+    },
+    "city": {
+      "type": "string",
+      "enum": ["Bengaluru", "Mumbai", "Delhi", "Pune", "Hyderabad"],
+      "description": "Transaction city"
+    },
+    "channel": {
+      "type": "string",
+      "enum": ["mobile", "web", "pos"],
+      "description": "Transaction channel"
+    },
+    "device_id": {
+      "type": "string",
+      "pattern": "^device-\\d{5}$",
+      "description": "Device identifier (device-00001 to device-10000)"
+    },
+    "transaction_type": {
+      "type": "string",
+      "enum": ["purchase", "refund"],
+      "description": "Transaction type"
+    }
+  },
+  "additionalProperties": false
+}
