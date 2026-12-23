@@ -1,0 +1,59 @@
+# Phase 8 template — NOT yet loaded into a live Prometheus instance
+# (Docker Desktop WSL integration is currently disabled in this distro).
+groups:
+  - name: financial_intelligence_streaming
+    rules:
+      - alert: FiStreamDown
+        expr: fi_stream_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Streaming processor reports down (fi_stream_up == 0)."
+
+      - alert: FiQuarantineRateWarning
+        expr: fi_last_quarantine_ratio >= 0.05 and fi_last_quarantine_ratio < 0.20
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Quarantine ratio exceeded 5% warning threshold."
+
+      - alert: FiQuarantineRateCritical
+        expr: fi_last_quarantine_ratio >= 0.20
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Quarantine ratio exceeded 20% critical threshold."
+
+      - alert: FiCommitStaleWarning
+        expr: (time() - fi_last_commit_timestamp_seconds) >= 300 and (time() - fi_last_commit_timestamp_seconds) < 900
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No batch commit observed in the last 5 minutes."
+
+      - alert: FiCommitStaleCritical
+        expr: (time() - fi_last_commit_timestamp_seconds) >= 900
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No batch commit observed in the last 15 minutes."
+
+      - alert: FiBatchDurationHigh
+        expr: fi_last_batch_duration_seconds >= 300
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Micro-batch duration exceeded 300 seconds."
+
+      - alert: FiStreamErrorsDetected
+        expr: increase(fi_stream_errors_total[5m]) >= 1
+        labels:
+          severity: critical
+        annotations:
+          summary: "Streaming query recorded at least one error in the last 5 minutes."

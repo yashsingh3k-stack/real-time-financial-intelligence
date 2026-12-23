@@ -379,12 +379,70 @@ def get_silver_columns(all_columns):
     return [c for c in all_columns if c not in excluded]
 
 
+def _init_optional_monitor():
+    """Opt-in Phase 7 monitoring hook.
+
+    Returns None when no MONITORING_* env var is configured so default imports
+    and existing unit/isolation tests do not pull in extra modules or threads.
+    """
+    enabled_flag = os.environ.get("MONITORING_ENABLED", "").lower() in {"1", "true", "yes"}
+    metrics_dir = os.environ.get("MONITORING_METRICS_DIR")
+    prom_path = os.environ.get("MONITORING_PROM_PATH")
+    json_path = os.environ.get("MONITORING_JSON_PATH")
+    port_raw = os.environ.get("MONITORING_METRICS_PORT")
+    json_logs = os.environ.get("MONITORING_JSON_LOGS", "").lower() in {"1", "true", "yes"}
+
+    if not any([enabled_flag, metrics_dir, prom_path, json_path, port_raw, json_logs]):
+        return None
+
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+
+    from monitoring.metrics import PipelineMetrics
+    from monitoring.structured_log import configure_logging
+
+    if json_logs:
+        configure_logging(json_format=True, component="transaction_stream")
+
+    if metrics_dir:
+        base = Path(metrics_dir)
+        prom_path = prom_path or str(base / "metrics.prom")
+        json_path = json_path or str(base / "metrics.json")
+
+    http_server = None
+    if port_raw:
+        from monitoring.metrics_server import MetricsHTTPServer
+
+        port = int(port_raw)
+        host = os.environ.get("MONITORING_METRICS_HOST", "127.0.0.1")
+        monitor = PipelineMetrics(prom_path=prom_path, json_path=json_path)
+        http_server = MetricsHTTPServer(host=host, port=port, registry=monitor.registry)
+        bound = http_server.start()
+        monitor._http_server = http_server
+        logger.info("Monitoring HTTP endpoint started on http://%s:%d/metrics", host, bound)
+        return monitor
+
+    return PipelineMetrics(prom_path=prom_path, json_path=json_path)
+
+
+def _notify_monitor(monitor, method: str, *args, **kwargs):
+    """Call a monitoring method best-effort so telemetry never breaks streaming."""
+    if monitor is None:
+        return
+    try:
+        getattr(monitor, method)(*args, **kwargs)
+    except Exception as mon_err:
+        logger.warning("Monitoring hook '%s' failed: %s", method, mon_err)
+
+
 class TransactionStreamProcessor:
     def __init__(self):
         self.spark = None
         self.query = None
         self.running = True
         self.batch_stats = {"total": 0, "valid": 0, "invalid": 0, "errors": 0}
+        self._monitor = _init_optional_monitor()
 
         # Signal handlers
         signal.signal(signal.SIGINT, self._signal_handler)
@@ -493,6 +551,8 @@ class TransactionStreamProcessor:
             logger.info(
                 f"Batch {batch_id}: valid commit marker present, skipping already-committed batch"
             )
+            _notify_monitor(getattr(self, "_monitor", None), "record_batch_skipped", batch_id)
+            _notify_monitor(getattr(self, "_monitor", None), "flush")
             return
 
         any_final_exists = any(path_exists(p) for p in final_paths.values())
@@ -624,6 +684,16 @@ class TransactionStreamProcessor:
         self.batch_stats["invalid"] += invalid_count
 
         batch_time = time.time() - batch_start
+        _notify_monitor(
+            getattr(self, "_monitor", None),
+            "record_batch_committed",
+            batch_id,
+            total_count,
+            valid_count,
+            invalid_count,
+            batch_time,
+        )
+        _notify_monitor(getattr(self, "_monitor", None), "flush")
         logger.info(
             f"Batch {batch_id}: total={total_count:,} valid={valid_count:,} "
             f"invalid={invalid_count:,} time={batch_time:.2f}s"
@@ -680,6 +750,8 @@ class TransactionStreamProcessor:
                             f"inputRowsPerSecond={input_rate:.0f}/sec "
                             f"processedRowsPerSecond={processed_rate:.0f}/sec"
                         )
+                    _notify_monitor(getattr(self, "_monitor", None), "record_progress", progress)
+                    _notify_monitor(getattr(self, "_monitor", None), "flush")
                 time.sleep(30)
 
             if not self.running:
@@ -690,6 +762,8 @@ class TransactionStreamProcessor:
         except Exception as e:
             logger.error(f"Streaming query failed: {e}", exc_info=True)
             self.batch_stats["errors"] += 1
+            _notify_monitor(getattr(self, "_monitor", None), "record_error")
+            _notify_monitor(getattr(self, "_monitor", None), "flush")
             raise
         finally:
             self._shutdown()
@@ -704,6 +778,9 @@ class TransactionStreamProcessor:
         finally:
             if self.spark:
                 self.spark.stop()
+        _notify_monitor(getattr(self, "_monitor", None), "set_up", False)
+        _notify_monitor(getattr(self, "_monitor", None), "flush")
+        _notify_monitor(getattr(self, "_monitor", None), "stop")
         logger.info(
             f"Final stats: total={self.batch_stats['total']:,} "
             f"valid={self.batch_stats['valid']:,} "
