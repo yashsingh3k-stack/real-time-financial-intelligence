@@ -94,7 +94,7 @@ Two different implementations, both correct, both on the **same 1M-record Silver
 ## Phase 6: Testing and Reliability
 | Task | Status | Notes |
 |------|--------|-------|
-| Unit and regression tests | COMPLETED | 222 tests passed in the latest verified run (48 analytics, 94 streaming, 80 producer) against real PySpark 3.5.6. |
+| Unit and regression tests | COMPLETED | 263 tests passed in the latest verified run (48 analytics, 18 monitoring, 80 producer, 117 streaming) against real PySpark 3.5.6. |
 | Live integration tests | COMPLETED (ISOLATED) | 2026-12-23: isolated 3-run graceful checkpoint-recovery test (`AUDIT_REPORT.md` §13) + `send_test_file.py` / `run_hardened_stream.sh` smoke test & mid-batch `SIGKILL` fail-closed drill (§14) passed. Manual replay & production-scale E2E remain separate. |
 | Producer unit tests | COMPLETED | 80 tests passed across `producer/test_transaction_producer_delivery.py` (35), `producer/test_transaction_producer_validation.py` (38), and `producer/test_send_test_file.py` (7), covering delivery semantics (confirmed/failed/uncertain), retry policy, validation, file safety, and cleanup. |
 | Failure/restart validation | COMPLETED | Resume and commit-marker validation unit-tested and verified live on 2026-12-23: isolated `SIGTERM` recovery (§13) and mid-batch `SIGKILL` fail-closed refusal on leftover `.staging.` dirs (§14; automatic cleanup rejected per safety requirements). |
@@ -104,7 +104,7 @@ Latest verified test command:
 
 `/home/yash/spark311env/bin/python -m pytest -v`
 
-Latest unit/regression result: **222 passed** (48 analytics, 94 streaming, 80 producer) against real PySpark 3.5.6.
+Latest unit/regression result: **263 passed** (48 analytics, 18 monitoring, 80 producer, 117 streaming) against real PySpark 3.5.6.
 
 Latest isolated live integration tests (2026-12-23): **PASSED** — (1) graceful `SIGTERM` checkpoint recovery (`transactions-iso-ckpt-20261223-154514`, §13) and (2) `send_test_file.py` + `run_hardened_stream.sh` smoke test and mid-batch `SIGKILL` fail-closed refusal (`transactions-iso-sigkill-20261223-163538`, §14). Read-only prod checkpoint consistency (`0`–`4`) also passed (§14). Manual `.staging.` cleanup/replay, mid-rename partial publication, and live Spark restart of the production checkpoint remain unverified.
 
@@ -112,7 +112,7 @@ Latest isolated live integration tests (2026-12-23): **PASSED** — (1) graceful
 
 | Task | Status | Notes |
 |------|--------|-------|
-| Monitoring setup | NOT STARTED | |
+| Monitoring setup | COMPLETED | Implemented in commit `dbee969` under `monitoring/` (stdlib metrics registry, JSON structured log formatter, alert rule evaluator, health checker, HTTP server for `/metrics`, `/health`, `/alerts`, YAML templates) with opt-in `MONITORING_*` hooks in `streaming/transaction_stream_hardened.py`; 18 tests passing in `monitoring/test_monitoring.py`. `promtool` validation of YAML templates remains pending Docker Desktop WSL integration. |
 
 ---
 
@@ -128,8 +128,8 @@ Latest isolated live integration tests (2026-12-23): **PASSED** — (1) graceful
 
 | Task | Status | Notes |
 |------|--------|-------|
-| README.md | NOT STARTED | |
-| Architecture docs | NOT STARTED | |
+| README.md | COMPLETED | Added `README.md` covering layout, host-native workflow, monitoring, dashboard, production isolation rules, Phase 8 Compose profiles (live validation marked pending), and `263/263` pytest command. |
+| Architecture docs | COMPLETED | Added `docs/ARCHITECTURE.md` with Mermaid data-flow diagram, schema contract, storage-layer idempotency, wrapper/container overrides, anomaly grain reconciliation, monitoring/alert rules, and Compose topology. |
 
 ---
 
