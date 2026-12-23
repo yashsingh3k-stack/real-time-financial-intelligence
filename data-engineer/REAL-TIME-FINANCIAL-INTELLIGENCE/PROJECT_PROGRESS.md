@@ -120,7 +120,7 @@ Latest isolated live integration tests (2026-12-23): **PASSED** — (1) graceful
 
 | Task | Status | Notes |
 |------|--------|-------|
-| Docker/Compose | IN PROGRESS (files-first) | Added `.dockerignore`, `.env.example`, `compose.yaml`, `docker/Dockerfile.{python,spark,dashboard}`, and `docker/prometheus.compose.yml`; added opt-in `TEST_HDFS_NAMESPACE` (authority-only override, path locked to `/financial-intelligence/testing`) and `TEST_KAFKA_LIST_VIA_PYTHON` overrides in `streaming/run_hardened_stream.py`, and wired Hadoop 3.3.6 client (`HDFS_BIN`) in `docker/Dockerfile.spark`. Offline override checks and 240/240 pytest passed. Live `docker compose build`/up, `promtool` validation, volume ownership, and Java 17 HDFS CLI checks remain pending Docker Desktop WSL integration. |
+| Docker/Compose | IN PROGRESS (files-first) | Added `.dockerignore`, `.env.example`, `compose.yaml`, `docker/Dockerfile.{python,spark,dashboard}`, and `docker/prometheus.compose.yml`; added opt-in `TEST_HDFS_NAMESPACE` (authority-only override, path locked to `/financial-intelligence/testing`) and `TEST_KAFKA_LIST_VIA_PYTHON` overrides in `streaming/run_hardened_stream.py`, and wired Hadoop 3.3.6 client (`HDFS_BIN`) in `docker/Dockerfile.spark`. Added permanent override unit tests in `streaming/test_container_overrides.py` (23 tests); 263/263 pytest passed. Live `docker compose build`/up, `promtool` validation, volume ownership, and Java 17 HDFS CLI checks remain pending Docker Desktop WSL integration. |
 
 ---
 
