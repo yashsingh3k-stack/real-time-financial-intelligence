@@ -94,17 +94,17 @@ Two different implementations, both correct, both on the **same 1M-record Silver
 ## Phase 6: Testing and Reliability
 | Task | Status | Notes |
 |------|--------|-------|
-| Unit and regression tests | COMPLETED | 133 tests passed in the latest verified run. |
+| Unit and regression tests | COMPLETED | 222 tests passed in the latest verified run (48 analytics, 94 streaming, 80 producer) against real PySpark 3.5.6. |
 | Live integration tests | NOT STARTED | No new live Kafka/Spark/HDFS integration run in that test result. |
-| Producer unit tests | COMPLETED | `producer/test_transaction_produce.py` — 35 tests covering delivery semantics (confirmed/failed/uncertain), retry policy, statistics, file safety, and cleanup. All passed. |
+| Producer unit tests | COMPLETED | 80 tests passed across `producer/test_transaction_producer_delivery.py` (35), `producer/test_transaction_producer_validation.py` (38), and `producer/test_send_test_file.py` (7), covering delivery semantics (confirmed/failed/uncertain), retry policy, validation, file safety, and cleanup. |
 | Failure/restart validation | COMPLETED | Resume and commit-marker validation are covered by tests; fail-closed behavior for partial publications implemented and tested (automatic cleanup rejected per safety requirements). |
 | Spark checkpoint recoverability | PARTIALLY VERIFIED | Structural checks for metadata and offset/commit log entries are implemented and unit-tested; successful Spark recovery and offset continuity remain unverified. |
 
 Latest verified test command:
 
-`/home/yash/spark311env/bin/python3 -m pytest streaming/test_hardened_stream.py streaming/test_stream_hardened.py streaming/test_transaction_stream_batch.py streaming/test_restart_recovery.py analytics/consolidated/ producer/test_transaction_produce.py -v`
+`/home/yash/spark311env/bin/python -m pytest -v`
 
-Latest result: **176 passed** (133 streaming/analytics + 35 producer + 8 new restart recovery). This was a unit/regression test run, not a live integration test.
+Latest result: **222 passed** (48 analytics, 94 streaming, 80 producer). This was a unit/regression test run against real PySpark 3.5.6, not a live integration test.
 
 ## Phase 7: Monitoring and Observability
 

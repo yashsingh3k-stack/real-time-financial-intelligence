@@ -189,7 +189,7 @@ The repository contains scripts requiring review before staging or execution.
 | `producer/transaction_producer.py` | Production-capable; defaults target `transactions-million` and 1,000,000 records. |
 | `producer/send_test_file.py` | Requires topic isolation, rate limiting, and record validation. |
 | `streaming/transaction_stream_hardened.py` | Hardened implementation reviewed with regression tests. |
-| `streaming/test_hardened_stream.py` | Live execution requires explicit isolated test settings. |
+| `streaming/run_hardened_stream.py` | Live execution requires explicit isolated test settings. |
 | `streaming/test_stream_hardened.py` | Streaming regression tests. |
 | `streaming/test_transaction_stream_batch.py` | Batch-processing tests. |
 | `streaming/transaction_e2e_test.py` | Uses paths under `million_run`; review before execution. |
@@ -211,8 +211,8 @@ Do not execute experimental scripts against production topics, HDFS paths, or ch
 | YARN staging under-replication | LOW | Expected in single-node environment; not project data |
 | Multiple streaming script variants | MEDIUM | Require consolidation and safety review |
 | Producer test utility safety | MEDIUM | `send_test_file.py` needs topic isolation, rate limiting, and validation |
-| Producer unit-test coverage | LOW | No dedicated producer unit-test suite identified |
-| Automated unit/regression tests | LOW | 133 tests passed in latest verified run; live integration remains separate |
+| Producer unit-test coverage | LOW | 80 tests passed across `producer/test_transaction_producer_delivery.py` (35), `producer/test_transaction_producer_validation.py` (38), and `producer/test_send_test_file.py` (7) |
+| Automated unit/regression tests | LOW | 222 tests passed in latest verified run (analytics 48, streaming 94, producer 80) against real PySpark 3.5.6; live integration remains separate |
 | Live integration and end-to-end validation | MEDIUM | Not completed in the latest test run |
 | Spark checkpoint recoverability | MEDIUM | STRUCTURAL VALIDATION ADDED — checkpoint metadata and offset/commit log structure are checked; successful Spark recovery remains unverified. |
 | Automatic cleanup of partial publication | REJECTED | Implementation violated safety constraints. Fail-closed behavior restored. Manual intervention required for partial publications. |
@@ -229,7 +229,7 @@ Resolved documentation issues:
 
 **Finding: PARTIALLY ADDRESSED — structural validation implemented; successful Spark recovery remains unverified.**
 
-The resume preflight in `streaming/test_hardened_stream.py` now calls `_validate_checkpoint_structure()` after confirming that the checkpoint path exists. The structural validator checks that:
+The resume preflight in `streaming/run_hardened_stream.py` now calls `_validate_checkpoint_structure()` after confirming that the checkpoint path exists. The structural validator checks that:
 - The checkpoint root is a directory.
 - `metadata` exists, is readable, contains valid JSON representing an object, and has a non-empty string `id`.
 - Both `offsets/` and `commits/` exist and contain at least one canonical numeric regular-file entry.
