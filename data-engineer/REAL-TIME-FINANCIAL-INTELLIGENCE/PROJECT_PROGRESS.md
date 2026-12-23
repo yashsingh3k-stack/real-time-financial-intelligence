@@ -95,10 +95,10 @@ Two different implementations, both correct, both on the **same 1M-record Silver
 | Task | Status | Notes |
 |------|--------|-------|
 | Unit and regression tests | COMPLETED | 222 tests passed in the latest verified run (48 analytics, 94 streaming, 80 producer) against real PySpark 3.5.6. |
-| Live integration tests | COMPLETED (ISOLATED) | 2026-12-23: isolated 3-run Kafka/Spark/HDFS checkpoint-recovery test (`transactions-iso-ckpt-20261223-154514`) passed (`batch_id=0` clean, `batch_id=1` resumed, idle `TEST_RESUME=1` with 0 duplicate batches). Production-scale E2E remains separate. |
+| Live integration tests | COMPLETED (ISOLATED) | 2026-12-23: isolated 3-run graceful checkpoint-recovery test (`AUDIT_REPORT.md` §13) + `send_test_file.py` / `run_hardened_stream.sh` smoke test & mid-batch `SIGKILL` fail-closed drill (§14) passed. Manual replay & production-scale E2E remain separate. |
 | Producer unit tests | COMPLETED | 80 tests passed across `producer/test_transaction_producer_delivery.py` (35), `producer/test_transaction_producer_validation.py` (38), and `producer/test_send_test_file.py` (7), covering delivery semantics (confirmed/failed/uncertain), retry policy, validation, file safety, and cleanup. |
-| Failure/restart validation | COMPLETED | Resume and commit-marker validation are covered by tests; fail-closed behavior for partial publications implemented and tested (automatic cleanup rejected per safety requirements). |
-| Spark checkpoint recoverability | PARTIALLY VERIFIED | Structural checks + isolated graceful-stop (`SIGTERM`) recovery, offset continuity, disjoint silver IDs (18/18), and idle `TEST_RESUME=1` restart verified on 2026-12-23 (see `AUDIT_REPORT.md` §8.1 & §13). Mid-batch `SIGKILL` recovery and production checkpoint recoverability remain unverified. |
+| Failure/restart validation | COMPLETED | Resume and commit-marker validation unit-tested and verified live on 2026-12-23: isolated `SIGTERM` recovery (§13) and mid-batch `SIGKILL` fail-closed refusal on leftover `.staging.` dirs (§14; automatic cleanup rejected per safety requirements). |
+| Spark checkpoint recoverability | PARTIALLY VERIFIED | Isolated `SIGTERM` recovery (§13), mid-batch `SIGKILL` fail-closed refusal on leftover `.staging.` dirs (§14), and read-only prod checkpoint consistency (`0`–`4`, §14) verified on 2026-12-23. Manual `.staging.` cleanup/replay and live prod checkpoint restart remain unverified. |
 
 Latest verified test command:
 
@@ -106,7 +106,7 @@ Latest verified test command:
 
 Latest unit/regression result: **222 passed** (48 analytics, 94 streaming, 80 producer) against real PySpark 3.5.6.
 
-Latest isolated live integration test (2026-12-23): **PASSED** for graceful `SIGTERM` checkpoint recovery (`transactions-iso-ckpt-20261223-154514`, batches `0` and `1` + idle `TEST_RESUME=1` restart; see `AUDIT_REPORT.md` §13). Production checkpoint and mid-batch `SIGKILL` crash recovery were not tested.
+Latest isolated live integration tests (2026-12-23): **PASSED** — (1) graceful `SIGTERM` checkpoint recovery (`transactions-iso-ckpt-20261223-154514`, §13) and (2) `send_test_file.py` + `run_hardened_stream.sh` smoke test and mid-batch `SIGKILL` fail-closed refusal (`transactions-iso-sigkill-20261223-163538`, §14). Read-only prod checkpoint consistency (`0`–`4`) also passed (§14). Manual `.staging.` cleanup/replay, mid-rename partial publication, and live Spark restart of the production checkpoint remain unverified.
 
 ## Phase 7: Monitoring and Observability
 
