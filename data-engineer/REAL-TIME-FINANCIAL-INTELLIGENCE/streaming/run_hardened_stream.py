@@ -70,8 +70,27 @@ def _require_env(name: str) -> str:
 def _list_kafka_topics():
     """Return the set of topics currently on the broker (read-only)."""
     bootstrap = os.environ.get("TEST_KAFKA_BOOTSTRAP", "localhost:9092")
+    if os.environ.get("TEST_KAFKA_LIST_VIA_PYTHON", "").strip().lower() in {"1", "true", "yes"}:
+        from kafka.admin import KafkaAdminClient
+
+        client = None
+        try:
+            client = KafkaAdminClient(
+                bootstrap_servers=bootstrap,
+                request_timeout_ms=10000,
+            )
+            return set(client.list_topics())
+        except Exception as exc:
+            raise RuntimeError(
+                f"Could not list Kafka topics from {bootstrap!r}: {exc}"
+            ) from exc
+        finally:
+            if client is not None:
+                client.close()
+
+    topics_script = os.environ.get("KAFKA_TOPICS_SCRIPT", KAFKA_TOPICS_SCRIPT)
     result = subprocess.run(
-        [KAFKA_TOPICS_SCRIPT, "--bootstrap-server", bootstrap, "--list"],
+        [topics_script, "--bootstrap-server", bootstrap, "--list"],
         capture_output=True,
         text=True,
     )
@@ -112,15 +131,55 @@ def _validate_topic(topic: str) -> None:
         )
 
 
+def _resolve_test_namespace() -> str:
+    """Return the isolated test namespace.
+
+    Defaults to tsh.TEST_NAMESPACE. When TEST_HDFS_NAMESPACE is set (e.g., for
+    Docker Compose), only the hdfs://<host>:<port> authority may change; the path
+    stays locked to /financial-intelligence/testing.
+    """
+    override = os.environ.get("TEST_HDFS_NAMESPACE", "").strip()
+    if not override:
+        return tsh.TEST_NAMESPACE
+    from urllib.parse import urlparse
+
+    parsed = urlparse(override)
+    if (
+        parsed.scheme != "hdfs"
+        or not parsed.hostname
+        or parsed.port is None
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+        or parsed.path != "/financial-intelligence/testing"
+    ):
+        raise RuntimeError(
+            f"Invalid TEST_HDFS_NAMESPACE {override!r}: must use scheme 'hdfs', "
+            "explicit host and port, no query/fragment, and exact path "
+            "'/financial-intelligence/testing'."
+        )
+    return override
+
+
 def _validate_base(base: str) -> None:
+    from urllib.parse import urlparse
+
     if base == tsh.PRODUCTION_BASE or base.startswith(tsh.PRODUCTION_BASE + "/"):
         raise RuntimeError(
             f"Refusing to use production HDFS base {base!r}."
         )
-    if not tsh._strict_descendant(base, tsh.TEST_NAMESPACE):
+    base_path = urlparse(base).path
+    if base_path == "/financial-intelligence/million_run" or base_path.startswith(
+        "/financial-intelligence/million_run/"
+    ):
+        raise RuntimeError(
+            f"Refusing to use production HDFS base {base!r}."
+        )
+    namespace = _resolve_test_namespace()
+    if not tsh._strict_descendant(base, namespace):
         raise RuntimeError(
             f"Refusing to use HDFS base {base!r}: it must live strictly under the "
-            f"isolated test namespace {tsh.TEST_NAMESPACE!r}."
+            f"isolated test namespace {namespace!r}."
         )
 
 

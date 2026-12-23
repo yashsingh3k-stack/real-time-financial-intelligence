@@ -1,0 +1,56 @@
+FROM python:3.11-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends openjdk-17-jre-headless curl ca-certificates procps \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -s "$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")" /opt/java-home
+
+COPY --from=apache/hadoop:3.3.6 /opt/hadoop /opt/hadoop
+
+ENV JAVA_HOME=/opt/java-home \
+    HADOOP_HOME=/opt/hadoop \
+    HDFS_BIN=/opt/hadoop/bin/hdfs \
+    HADOOP_LOG_DIR=/tmp/hadoop-logs \
+    PATH="/opt/java-home/bin:/opt/hadoop/bin:${PATH}"
+
+WORKDIR /app
+
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Pin the exact Spark 3.5.6 Kafka connector JAR set matching streaming/transaction_stream_hardened.py
+RUN mkdir -p /opt/spark-jars \
+    && curl -fsSL -o /opt/spark-jars/spark-sql-kafka-0-10_2.12-3.5.6.jar \
+       https://repo1.maven.org/maven2/org/apache/spark/spark-sql-kafka-0-10_2.12/3.5.6/spark-sql-kafka-0-10_2.12-3.5.6.jar \
+    && curl -fsSL -o /opt/spark-jars/spark-token-provider-kafka-0-10_2.12-3.5.6.jar \
+       https://repo1.maven.org/maven2/org/apache/spark/spark-token-provider-kafka-0-10_2.12/3.5.6/spark-token-provider-kafka-0-10_2.12-3.5.6.jar \
+    && curl -fsSL -o /opt/spark-jars/kafka-clients-3.4.1.jar \
+       https://repo1.maven.org/maven2/org/apache/kafka/kafka-clients/3.4.1/kafka-clients-3.4.1.jar \
+    && curl -fsSL -o /opt/spark-jars/commons-pool2-2.11.1.jar \
+       https://repo1.maven.org/maven2/org/apache/commons/commons-pool2/2.11.1/commons-pool2-2.11.1.jar \
+    && curl -fsSL -o /opt/spark-jars/lz4-java-1.8.0.jar \
+       https://repo1.maven.org/maven2/org/lz4/lz4-java/1.8.0/lz4-java-1.8.0.jar \
+    && curl -fsSL -o /opt/spark-jars/slf4j-api-2.0.7.jar \
+       https://repo1.maven.org/maven2/org/slf4j/slf4j-api/2.0.7/slf4j-api-2.0.7.jar
+
+ENV SPARK_KAFKA_JARS="/opt/spark-jars/spark-sql-kafka-0-10_2.12-3.5.6.jar,/opt/spark-jars/spark-token-provider-kafka-0-10_2.12-3.5.6.jar,/opt/spark-jars/kafka-clients-3.4.1.jar,/opt/spark-jars/commons-pool2-2.11.1.jar,/opt/spark-jars/lz4-java-1.8.0.jar,/opt/spark-jars/slf4j-api-2.0.7.jar"
+
+COPY streaming/ ./streaming/
+COPY monitoring/ ./monitoring/
+COPY analytics/ ./analytics/
+COPY producer/ ./producer/
+COPY schemas/ ./schemas/
+
+RUN useradd --create-home --uid 10001 appuser \
+    && mkdir -p /var/lib/fi-metrics \
+    && chown -R appuser:appuser /app /var/lib/fi-metrics
+
+USER appuser
+
+EXPOSE 9108
+
+CMD ["sh", "-c", "exec spark-submit --master local[2] --jars \"$SPARK_KAFKA_JARS\" streaming/run_hardened_stream.py"]
