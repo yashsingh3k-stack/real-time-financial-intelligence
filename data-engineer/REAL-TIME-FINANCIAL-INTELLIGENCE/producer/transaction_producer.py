@@ -521,7 +521,7 @@ class TransactionProducer:
             logger.exception("Unexpected error during producer cleanup")
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description="Produce synthetic financial transactions to Kafka")
     parser.add_argument("--count", type=int, default=100, help="Number of transactions to generate")
     parser.add_argument("--rate", type=int, default=1000, help="Transactions per second")
@@ -533,6 +533,11 @@ def main():
     parser.add_argument("--bootstrap", default="localhost:9092", help="Kafka bootstrap servers")
     parser.add_argument("--output", help="Also write to JSONL file")
     parser.add_argument("--retries", type=int, default=3, help="Max retries per message")
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
 
     if args.count < 1:

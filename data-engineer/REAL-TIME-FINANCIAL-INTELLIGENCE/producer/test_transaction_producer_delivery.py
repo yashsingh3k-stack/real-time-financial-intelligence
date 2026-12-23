@@ -426,12 +426,9 @@ class TestSendWithRetry:
     def test_cli_default_count_is_small(self):
         """Test: CLI default --count is a small test-safe value."""
         import producer.transaction_producer as tp_module
-        import argparse
 
-        # Create parser and check default
-        parser = argparse.ArgumentParser()
-        parser.add_argument("--count", type=int, default=100)
-        args = parser.parse_args([])
+        parser = tp_module.build_parser()
+        args = parser.parse_args(["--topic", "transactions-iso-test"])
         assert args.count == 100, "Default count should be small (100) for testing"
 
     def test_producer_flush_called_once_reliably(self):
