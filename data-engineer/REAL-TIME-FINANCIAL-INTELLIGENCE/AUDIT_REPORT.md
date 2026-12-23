@@ -186,7 +186,7 @@ The repository contains scripts requiring review before staging or execution.
 
 | File | Review status |
 |------|---------------|
-| `producer/transaction_producer.py` | Production-capable; defaults target `transactions-million` and 1,000,000 records. |
+| `producer/transaction_producer.py` | Defaults `--count` to 100 and requires an isolated `--topic` (`transactions-iso-*`). |
 | `producer/send_test_file.py` | Requires topic isolation, rate limiting, and record validation. |
 | `streaming/transaction_stream_hardened.py` | Hardened implementation reviewed with regression tests. |
 | `streaming/run_hardened_stream.py` | Live execution requires explicit isolated test settings. |
