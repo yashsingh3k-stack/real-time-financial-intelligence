@@ -1,0 +1,1 @@
+# Streaming package for Real-Time Financial Intelligence

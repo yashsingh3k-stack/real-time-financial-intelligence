@@ -34,7 +34,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import transaction_stream_hardened as tsh
+import streaming.transaction_stream_hardened as tsh
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("TestRunner")
@@ -443,6 +443,254 @@ def _validate_all_markers(base: str) -> int:
     return max(batch_dirs)
 
 
+def _create_valid_checkpoint(checkpoint_path: Path) -> None:
+    """
+    Create a synthetic structurally valid Spark checkpoint for testing.
+
+    This creates the minimum required structure:
+    - checkpoint/
+      - metadata (JSON with non-empty "id")
+      - offsets/
+        - 0 (canonical batch log file)
+      - commits/
+        - 0 (canonical batch log file)
+
+    Args:
+        checkpoint_path: Path object for the checkpoint directory to create
+    """
+    checkpoint_path.mkdir(parents=True, exist_ok=True)
+
+    # metadata with non-empty id
+    metadata = {"id": "test-checkpoint-id-123", "version": 1}
+    (checkpoint_path / "metadata").write_text(json.dumps(metadata))
+
+    # offsets/ with canonical batch log
+    offsets_dir = checkpoint_path / "offsets"
+    offsets_dir.mkdir(parents=True, exist_ok=True)
+    (offsets_dir / "0").write_text("{}")
+
+    # commits/ with canonical batch log
+    commits_dir = checkpoint_path / "commits"
+    commits_dir.mkdir(parents=True, exist_ok=True)
+    (commits_dir / "0").write_text("{}")
+
+
+# Module-level helper to list directory entries (HDFS and local).
+# Exported for test access so parsing logic is not duplicated.
+def _list_dir_entries(path: str) -> list:
+    """List directory entries for both HDFS and local paths.
+
+    Returns a list of (name, is_file) tuples where:
+    - name: basename of the entry
+    - is_file: True only for regular files (not directories, symlinks, etc.)
+
+    HDFS -ls format: perm repl owner group size date time path [-> target]
+    - parts[0] = permission string (e.g., "drwxr-xr-x")
+    - parts[7] = full entry path (e.g., "hdfs://.../offsets/0")
+    - parts[8] = "->" (only for symlinks)
+    - parts[9] = target (only for symlinks)
+    """
+    if tsh._is_hdfs(path):
+        result = tsh._run_hdfs(["-ls", path])
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"Could not list checkpoint directory {path!r}: "
+                f"{result.stderr.strip() or result.stdout.strip()}"
+            )
+        entries = []
+        for line in (result.stdout or "").splitlines():
+            parts = line.split()
+            if len(parts) >= 8:
+                entry_path = parts[7]
+                name = entry_path.rstrip("/").rsplit("/", 1)[-1]
+                file_type = parts[0][0] if parts[0] else '?'
+                is_file = (file_type == '-')
+                entries.append((name, is_file))
+        return entries
+    else:
+        local_path = tsh._local_path(path)
+        if not os.path.isdir(local_path):
+            return []
+        entries = []
+        for entry in os.listdir(local_path):
+            full_path = os.path.join(local_path, entry)
+            entries.append((entry, os.path.isfile(full_path)))
+        return entries
+
+
+def _validate_checkpoint_structure(checkpoint: str) -> None:
+    """
+    Validate Spark Structured Streaming checkpoint structure.
+
+    This validator checks the structural integrity of a Spark checkpoint directory.
+    It does NOT prove recoverability — a structurally valid checkpoint may still
+    fail to resume due to version mismatches, schema changes, or data corruption.
+
+    Requirements (all must pass):
+    - Checkpoint root is a directory
+    - `metadata` is a readable JSON file containing a non-empty `id` field
+    - `offsets/` exists as a directory and contains at least one canonical
+      numeric batch-log file (e.g., "0", "1", "10") that is a regular file
+    - `commits/` exists as a directory and contains at least one canonical
+      numeric batch-log file (e.g., "0", "1", "10") that is a regular file
+
+    Supports both local filesystem paths and HDFS paths (hdfs://...).
+    Uses tsh filesystem helpers for path operations.
+
+    Args:
+        checkpoint: Path to the checkpoint directory (local or HDFS)
+
+    Raises:
+        RuntimeError: If any structural requirement is not met, with a clear
+            message identifying the specific failure.
+    """
+    import re
+
+    # Canonical batch log pattern: non-negative integer, no leading zeros (except "0")
+    BATCH_LOG_PATTERN = re.compile(r"^(0|[1-9]\d*)$")
+
+    # 1. Checkpoint root must be a directory
+    if tsh._is_hdfs(checkpoint):
+        result = tsh._run_hdfs(["-test", "-d", checkpoint])
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"Checkpoint root must be a directory: {checkpoint!r} "
+                f"(not found or not a directory)"
+            )
+    else:
+        local_root = tsh._local_path(checkpoint)
+        if not os.path.isdir(local_root):
+            raise RuntimeError(
+                f"Checkpoint root must be a directory: {local_root!r} "
+                f"(not found or not a directory)"
+            )
+
+    # 2. metadata file must exist, be readable JSON, and contain non-empty 'id'
+    metadata_path = f"{checkpoint}/metadata"
+    if tsh._is_hdfs(metadata_path):
+        result = tsh._run_hdfs(["-test", "-f", metadata_path])
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"Checkpoint metadata file missing: {metadata_path!r}"
+            )
+        # Read metadata via hdfs dfs -cat
+        cat_result = tsh._run_hdfs(["-cat", metadata_path])
+        if cat_result.returncode != 0:
+            raise RuntimeError(
+                f"Could not read checkpoint metadata: {metadata_path!r}: "
+                f"{cat_result.stderr.strip() or cat_result.stdout.strip()}"
+            )
+        metadata_content = cat_result.stdout.strip()
+    else:
+        local_meta = tsh._local_path(metadata_path)
+        if not os.path.isfile(local_meta):
+            raise RuntimeError(
+                f"Checkpoint metadata file missing: {local_meta!r}"
+            )
+        try:
+            with open(local_meta, "r") as f:
+                metadata_content = f.read()
+        except Exception as e:
+            raise RuntimeError(
+                f"Could not read checkpoint metadata: {local_meta!r}: {e}"
+            )
+
+    if not metadata_content:
+        raise RuntimeError(
+            f"Checkpoint metadata file is empty: {metadata_path!r}"
+        )
+
+    try:
+        metadata = json.loads(metadata_content)
+    except json.JSONDecodeError as e:
+        raise RuntimeError(
+            f"Checkpoint metadata is not valid JSON: {metadata_path!r}: {e}"
+        )
+
+    # Require metadata to be a JSON object (dict)
+    if not isinstance(metadata, dict):
+        raise RuntimeError(
+            f"Checkpoint metadata must be a JSON object, got {type(metadata).__name__}: "
+            f"{metadata_path!r}"
+        )
+
+    checkpoint_id = metadata.get("id")
+    if not checkpoint_id or not isinstance(checkpoint_id, str) or not checkpoint_id.strip():
+        raise RuntimeError(
+            f"Checkpoint metadata missing non-empty 'id' field: {metadata_path!r}"
+        )
+
+    # 3. offsets/ directory must exist and contain at least one canonical batch log FILE
+    offsets_dir = f"{checkpoint}/offsets"
+    if tsh._is_hdfs(offsets_dir):
+        result = tsh._run_hdfs(["-test", "-d", offsets_dir])
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"Checkpoint offsets directory missing: {offsets_dir!r}"
+            )
+    else:
+        local_offsets = tsh._local_path(offsets_dir)
+        if not os.path.isdir(local_offsets):
+            raise RuntimeError(
+                f"Checkpoint offsets directory missing: {local_offsets!r}"
+            )
+
+    offsets_entries = _list_dir_entries(offsets_dir)
+    if not offsets_entries:
+        raise RuntimeError(
+            f"Checkpoint offsets directory is empty: {offsets_dir!r}. "
+            f"Expected at least one canonical batch log file (e.g., 0, 1, 10)."
+        )
+
+    has_valid_offset = False
+    for entry_name, is_file in offsets_entries:
+        if BATCH_LOG_PATTERN.fullmatch(entry_name) and is_file:
+            has_valid_offset = True
+            break
+
+    if not has_valid_offset:
+        raise RuntimeError(
+            f"Checkpoint offsets directory contains no valid batch log files: "
+            f"{offsets_dir!r}. Found: {offsets_entries}. "
+            f"Expected canonical numeric names (e.g., 0, 1, 10) as regular files."
+        )
+
+    # 4. commits/ directory must exist and contain at least one canonical batch log FILE
+    commits_dir = f"{checkpoint}/commits"
+    if tsh._is_hdfs(commits_dir):
+        result = tsh._run_hdfs(["-test", "-d", commits_dir])
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"Checkpoint commits directory missing: {commits_dir!r}"
+            )
+    else:
+        local_commits = tsh._local_path(commits_dir)
+        if not os.path.isdir(local_commits):
+            raise RuntimeError(
+                f"Checkpoint commits directory missing: {local_commits!r}"
+            )
+
+    commits_entries = _list_dir_entries(commits_dir)
+    if not commits_entries:
+        raise RuntimeError(
+            f"Checkpoint commits directory is empty: {commits_dir!r}. "
+            f"Expected at least one canonical batch log file (e.g., 0, 1, 10)."
+        )
+
+    has_valid_commit = False
+    for entry_name, is_file in commits_entries:
+        if BATCH_LOG_PATTERN.fullmatch(entry_name) and is_file:
+            has_valid_commit = True
+            break
+
+    if not has_valid_commit:
+        raise RuntimeError(
+            f"Checkpoint commits directory contains no valid batch log files: "
+            f"{commits_dir!r}. Found: {commits_entries}. "
+            f"Expected canonical numeric names (e.g., 0, 1, 10) as regular files."
+        )
+
+
 def _validate_resume(base: str, checkpoint: str) -> int:
     """
     Validate that a previous run's commit manifests and published layers exist.
@@ -459,6 +707,10 @@ def _validate_resume(base: str, checkpoint: str) -> int:
             f"Resume mode requires an existing checkpoint: {checkpoint!r}. "
             f"Found nothing to resume from."
         )
+
+    # Validate Spark checkpoint structure before accepting resume mode
+    _validate_checkpoint_structure(checkpoint)
+
     return _validate_all_markers(base)
 
 
@@ -574,7 +826,7 @@ class TestValidateResume:
         base = tmp_path / "test-run"
         base.mkdir()
         checkpoint = base / "checkpoints" / "transactions"
-        checkpoint.mkdir(parents=True)
+        _create_valid_checkpoint(checkpoint)
 
         with pytest.raises(RuntimeError, match="No previous batch was committed"):
             _validate_resume(str(base), str(checkpoint))
@@ -586,7 +838,7 @@ class TestValidateResume:
         commits = base / "commits"
         commits.mkdir()
         checkpoint = base / "checkpoints" / "transactions"
-        checkpoint.mkdir(parents=True)
+        _create_valid_checkpoint(checkpoint)
 
         with pytest.raises(RuntimeError, match="No batch_id=\\* directories found"):
             _validate_resume(str(base), str(checkpoint))
@@ -599,7 +851,7 @@ class TestValidateResume:
         commits.mkdir()
         (commits / "batch_id=0").mkdir()
         checkpoint = base / "checkpoints" / "transactions"
-        checkpoint.mkdir(parents=True)
+        _create_valid_checkpoint(checkpoint)
 
         # Missing manifest.json
         with pytest.raises(RuntimeError, match="Commit marker manifest is missing"):
@@ -630,14 +882,15 @@ class TestValidateResume:
             layer_path = Path(manifest["published_paths"][layer])
             layer_path.mkdir(parents=True, exist_ok=True)
 
-        # Create checkpoint directory so resume validation can proceed
-        (Path(base) / "checkpoints" / "transactions").mkdir(parents=True, exist_ok=True)
+        # Create valid checkpoint structure so resume validation can proceed
+        checkpoint = Path(base) / "checkpoints" / "transactions"
+        _create_valid_checkpoint(checkpoint)
 
         # Mock _strict_descendant to allow local test paths
         monkeypatch.setattr(tsh, "_strict_descendant", lambda child, parent: True)
 
         with pytest.raises(RuntimeError, match="missing layers"):
-            _validate_resume(base, f"{base}/checkpoints/transactions")
+            _validate_resume(base, str(checkpoint))
 
     def test_valid_committed_batch_succeeds(self, tmp_path):
         """Valid committed batch should return last batch_id."""
@@ -667,7 +920,7 @@ class TestValidateResume:
         (marker_path / "manifest.json").write_text(json.dumps(manifest))
 
         checkpoint = base / "checkpoints" / "transactions"
-        checkpoint.mkdir(parents=True)
+        _create_valid_checkpoint(checkpoint)
 
         result = _validate_resume(str(base), str(checkpoint))
         assert result == 0
@@ -700,7 +953,7 @@ class TestValidateResume:
             (marker_path / "manifest.json").write_text(json.dumps(manifest))
 
         checkpoint = base / "checkpoints" / "transactions"
-        checkpoint.mkdir(parents=True)
+        _create_valid_checkpoint(checkpoint)
 
         result = _validate_resume(str(base), str(checkpoint))
         assert result == 2
@@ -734,7 +987,7 @@ class TestValidateResume:
             (marker_path / "manifest.json").write_text(json.dumps(manifest))
 
         checkpoint = base / "checkpoints" / "transactions"
-        checkpoint.mkdir(parents=True)
+        _create_valid_checkpoint(checkpoint)
 
         with pytest.raises(RuntimeError, match="batch sequence is incomplete"):
             _validate_resume(str(base), str(checkpoint))
@@ -774,7 +1027,7 @@ class TestValidateResume:
         (marker_path / "manifest.json").write_text(json.dumps(manifest))
 
         checkpoint = base / "checkpoints" / "transactions"
-        checkpoint.mkdir(parents=True)
+        _create_valid_checkpoint(checkpoint)
 
         with pytest.raises(RuntimeError, match="leftover staging directory"):
             _validate_resume(str(base), str(checkpoint))
@@ -837,9 +1090,9 @@ class TestConfigureFromEnvironment:
         }
         (marker_path / "manifest.json").write_text(json.dumps(manifest))
 
-        # Checkpoint must exist for resume mode
+        # Checkpoint must exist for resume mode with valid structure
         checkpoint = base / "checkpoints" / "transactions"
-        checkpoint.mkdir(parents=True)
+        _create_valid_checkpoint(checkpoint)
 
         monkeypatch.setenv("TEST_KAFKA_TOPIC", "transactions-iso-test-resume")
         monkeypatch.setenv("TEST_HDFS_BASE", str(base))
@@ -880,6 +1133,456 @@ class TestConfigureFromEnvironment:
 
         with pytest.raises(RuntimeError, match="Refusing to use production checkpoint path"):
             configure_from_environment()
+
+
+# =============================================================================
+# Checkpoint Structure Validation Tests
+# =============================================================================
+
+class TestValidateCheckpointStructure:
+    """Tests for _validate_checkpoint_structure function."""
+
+    def test_valid_checkpoint_passes(self, tmp_path):
+        """Structurally valid checkpoint should pass validation."""
+        checkpoint = tmp_path / "valid-checkpoint"
+        _create_valid_checkpoint(checkpoint)
+
+        _validate_checkpoint_structure(str(checkpoint))  # Should not raise
+
+    def test_empty_checkpoint_rejected(self, tmp_path):
+        """Empty checkpoint directory should be rejected."""
+        checkpoint = tmp_path / "empty-checkpoint"
+        checkpoint.mkdir(parents=True)
+
+        with pytest.raises(RuntimeError, match="Checkpoint metadata file missing"):
+            _validate_checkpoint_structure(str(checkpoint))
+
+    def test_missing_metadata_rejected(self, tmp_path):
+        """Missing metadata file should be rejected."""
+        checkpoint = tmp_path / "no-metadata"
+        checkpoint.mkdir(parents=True)
+        (checkpoint / "offsets").mkdir()
+        (checkpoint / "commits").mkdir()
+
+        with pytest.raises(RuntimeError, match="Checkpoint metadata file missing"):
+            _validate_checkpoint_structure(str(checkpoint))
+
+    def test_malformed_metadata_rejected(self, tmp_path):
+        """Malformed (non-JSON) metadata should be rejected."""
+        checkpoint = tmp_path / "bad-metadata"
+        checkpoint.mkdir(parents=True)
+        (checkpoint / "metadata").write_text("not valid json")
+        (checkpoint / "offsets").mkdir()
+        (checkpoint / "commits").mkdir()
+
+        with pytest.raises(RuntimeError, match="not valid JSON"):
+            _validate_checkpoint_structure(str(checkpoint))
+
+    def test_metadata_missing_id_rejected(self, tmp_path):
+        """Metadata without 'id' field should be rejected."""
+        checkpoint = tmp_path / "no-id"
+        checkpoint.mkdir(parents=True)
+        (checkpoint / "metadata").write_text(json.dumps({"version": 1}))
+        (checkpoint / "offsets").mkdir()
+        (checkpoint / "commits").mkdir()
+
+        with pytest.raises(RuntimeError, match="missing non-empty 'id' field"):
+            _validate_checkpoint_structure(str(checkpoint))
+
+    def test_metadata_empty_id_rejected(self, tmp_path):
+        """Metadata with empty 'id' should be rejected."""
+        checkpoint = tmp_path / "empty-id"
+        checkpoint.mkdir(parents=True)
+        (checkpoint / "metadata").write_text(json.dumps({"id": "", "version": 1}))
+        (checkpoint / "offsets").mkdir()
+        (checkpoint / "commits").mkdir()
+
+        with pytest.raises(RuntimeError, match="missing non-empty 'id' field"):
+            _validate_checkpoint_structure(str(checkpoint))
+
+    def test_missing_offsets_rejected(self, tmp_path):
+        """Missing offsets directory should be rejected."""
+        checkpoint = tmp_path / "no-offsets"
+        checkpoint.mkdir(parents=True)
+        (checkpoint / "metadata").write_text(json.dumps({"id": "test-123"}))
+        (checkpoint / "commits").mkdir()
+
+        with pytest.raises(RuntimeError, match="offsets directory missing"):
+            _validate_checkpoint_structure(str(checkpoint))
+
+    def test_empty_offsets_rejected(self, tmp_path):
+        """Empty offsets directory should be rejected."""
+        checkpoint = tmp_path / "empty-offsets"
+        checkpoint.mkdir(parents=True)
+        (checkpoint / "metadata").write_text(json.dumps({"id": "test-123"}))
+        (checkpoint / "offsets").mkdir()
+        (checkpoint / "commits").mkdir()
+
+        with pytest.raises(RuntimeError, match="offsets directory is empty"):
+            _validate_checkpoint_structure(str(checkpoint))
+
+    def test_offsets_no_valid_batch_log_rejected(self, tmp_path):
+        """Offsets directory without canonical batch log should be rejected."""
+        checkpoint = tmp_path / "bad-offsets"
+        checkpoint.mkdir(parents=True)
+        (checkpoint / "metadata").write_text(json.dumps({"id": "test-123"}))
+        offsets = checkpoint / "offsets"
+        offsets.mkdir()
+        (offsets / "invalid_name").write_text("{}")
+        (checkpoint / "commits").mkdir()
+
+        with pytest.raises(RuntimeError, match="no valid batch log files"):
+            _validate_checkpoint_structure(str(checkpoint))
+
+    def test_missing_commits_rejected(self, tmp_path):
+        """Missing commits directory should be rejected."""
+        checkpoint = tmp_path / "no-commits"
+        checkpoint.mkdir(parents=True)
+        (checkpoint / "metadata").write_text(json.dumps({"id": "test-123"}))
+        (checkpoint / "offsets").mkdir()
+        (checkpoint / "offsets" / "0").write_text("{}")
+
+        with pytest.raises(RuntimeError, match="commits directory missing"):
+            _validate_checkpoint_structure(str(checkpoint))
+
+    def test_empty_commits_rejected(self, tmp_path):
+        """Empty commits directory should be rejected."""
+        checkpoint = tmp_path / "empty-commits"
+        checkpoint.mkdir(parents=True)
+        (checkpoint / "metadata").write_text(json.dumps({"id": "test-123"}))
+        (checkpoint / "offsets").mkdir()
+        (checkpoint / "offsets" / "0").write_text("{}")
+        (checkpoint / "commits").mkdir()
+
+        with pytest.raises(RuntimeError, match="commits directory is empty"):
+            _validate_checkpoint_structure(str(checkpoint))
+
+    def test_commits_no_valid_batch_log_rejected(self, tmp_path):
+        """Commits directory without canonical batch log should be rejected."""
+        checkpoint = tmp_path / "bad-commits"
+        checkpoint.mkdir(parents=True)
+        (checkpoint / "metadata").write_text(json.dumps({"id": "test-123"}))
+        (checkpoint / "offsets").mkdir()
+        (checkpoint / "offsets" / "0").write_text("{}")
+        commits = checkpoint / "commits"
+        commits.mkdir()
+        (commits / "invalid_name").write_text("{}")
+
+        with pytest.raises(RuntimeError, match="no valid batch log files"):
+            _validate_checkpoint_structure(str(checkpoint))
+
+    def test_checkpoint_root_not_directory_rejected(self, tmp_path):
+        """Checkpoint root as file (not directory) should be rejected."""
+        checkpoint = tmp_path / "not-a-dir"
+        checkpoint.write_text("I am a file")
+
+        with pytest.raises(RuntimeError, match="must be a directory"):
+            _validate_checkpoint_structure(str(checkpoint))
+
+    def test_valid_checkpoint_with_multiple_batch_logs_passes(self, tmp_path):
+        """Checkpoint with multiple batch logs in offsets and commits should pass."""
+        checkpoint = tmp_path / "multi-batch"
+        checkpoint.mkdir(parents=True)
+        (checkpoint / "metadata").write_text(json.dumps({"id": "test-456"}))
+        offsets = checkpoint / "offsets"
+        offsets.mkdir()
+        for bid in (0, 1, 2, 10):
+            (offsets / str(bid)).write_text("{}")
+        commits = checkpoint / "commits"
+        commits.mkdir()
+        for bid in (0, 1, 2, 10):
+            (commits / str(bid)).write_text("{}")
+
+        _validate_checkpoint_structure(str(checkpoint))  # Should not raise
+
+    def test_metadata_json_array_rejected(self, tmp_path):
+        """Metadata containing JSON array should be rejected."""
+        checkpoint = tmp_path / "array-metadata"
+        checkpoint.mkdir(parents=True)
+        (checkpoint / "metadata").write_text(json.dumps(["not", "an", "object"]))
+        (checkpoint / "offsets").mkdir()
+        (checkpoint / "offsets" / "0").write_text("{}")
+        (checkpoint / "commits").mkdir()
+        (checkpoint / "commits" / "0").write_text("{}")
+
+        with pytest.raises(RuntimeError, match="must be a JSON object"):
+            _validate_checkpoint_structure(str(checkpoint))
+
+    def test_metadata_json_null_rejected(self, tmp_path):
+        """Metadata containing JSON null should be rejected."""
+        checkpoint = tmp_path / "null-metadata"
+        checkpoint.mkdir(parents=True)
+        (checkpoint / "metadata").write_text("null")
+        (checkpoint / "offsets").mkdir()
+        (checkpoint / "offsets" / "0").write_text("{}")
+        (checkpoint / "commits").mkdir()
+        (checkpoint / "commits" / "0").write_text("{}")
+
+        with pytest.raises(RuntimeError, match="must be a JSON object"):
+            _validate_checkpoint_structure(str(checkpoint))
+
+    def test_offsets_numeric_directory_rejected(self, tmp_path):
+        """Numeric directory named '0' in offsets/ should be rejected (not a regular file)."""
+        checkpoint = tmp_path / "dir-in-offsets"
+        checkpoint.mkdir(parents=True)
+        (checkpoint / "metadata").write_text(json.dumps({"id": "test-123"}))
+        offsets = checkpoint / "offsets"
+        offsets.mkdir()
+        # Create a directory named "0" instead of a file
+        (offsets / "0").mkdir()
+        (checkpoint / "commits").mkdir()
+        (checkpoint / "commits" / "0").write_text("{}")
+
+        with pytest.raises(RuntimeError, match="no valid batch log files"):
+            _validate_checkpoint_structure(str(checkpoint))
+
+    def test_commits_numeric_directory_rejected(self, tmp_path):
+        """Numeric directory named '0' in commits/ should be rejected (not a regular file)."""
+        checkpoint = tmp_path / "dir-in-commits"
+        checkpoint.mkdir(parents=True)
+        (checkpoint / "metadata").write_text(json.dumps({"id": "test-123"}))
+        (checkpoint / "offsets").mkdir()
+        (checkpoint / "offsets" / "0").write_text("{}")
+        commits = checkpoint / "commits"
+        commits.mkdir()
+        # Create a directory named "0" instead of a file
+        (commits / "0").mkdir()
+
+        with pytest.raises(RuntimeError, match="no valid batch log files"):
+            _validate_checkpoint_structure(str(checkpoint))
+
+    # --- HDFS mocked tests for batch-log file type validation ---
+
+    def test_hdfs_regular_file_accepted(self, monkeypatch):
+        """HDFS regular file named '0' in offsets/ and commits/ should be accepted."""
+        checkpoint = "hdfs://localhost:9000/testing/checkpoint"
+
+        # Mock HDFS -ls output for offsets/ showing a regular file (starts with '-')
+        hdfs_ls_offsets = """\
+-rw-r--r--   3 user supergroup       1234 2026-11-22 10:00 hdfs://localhost:9000/testing/checkpoint/offsets/0
+"""
+        # Mock HDFS -ls output for commits/ showing a regular file
+        hdfs_ls_commits = """\
+-rw-r--r--   3 user supergroup       1234 2026-11-22 10:00 hdfs://localhost:9000/testing/checkpoint/commits/0
+"""
+
+        def mock_run_hdfs(args):
+            if args[0] == "-ls":
+                path = args[1]
+                expected_offsets = "hdfs://localhost:9000/testing/checkpoint/offsets"
+                expected_commits = "hdfs://localhost:9000/testing/checkpoint/commits"
+                if path == expected_offsets:
+                    class Result:
+                        returncode = 0
+                        stdout = hdfs_ls_offsets
+                        stderr = ""
+                    return Result()
+                elif path == expected_commits:
+                    class Result:
+                        returncode = 0
+                        stdout = hdfs_ls_commits
+                        stderr = ""
+                    return Result()
+                raise AssertionError(f"Unexpected -ls path in test: {path!r}")
+            if args[0] == "-test" and args[1] == "-d":
+                expected_paths = {
+                    "hdfs://localhost:9000/testing/checkpoint",
+                    "hdfs://localhost:9000/testing/checkpoint/offsets",
+                    "hdfs://localhost:9000/testing/checkpoint/commits",
+                }
+                if args[2] in expected_paths:
+                    class Result:
+                        returncode = 0
+                        stdout = ""
+                        stderr = ""
+                    return Result()
+                raise AssertionError(f"Unexpected -test -d path: {args[2]!r}")
+            if args[0] == "-test" and args[1] == "-f":
+                expected_meta = "hdfs://localhost:9000/testing/checkpoint/metadata"
+                if args[2] == expected_meta:
+                    class Result:
+                        returncode = 0
+                        stdout = ""
+                        stderr = ""
+                    return Result()
+                raise AssertionError(f"Unexpected -test -f path: {args[2]!r}")
+            if args[0] == "-cat":
+                expected_meta = "hdfs://localhost:9000/testing/checkpoint/metadata"
+                if args[1] == expected_meta:
+                    class Result:
+                        returncode = 0
+                        stdout = '{"id": "test-123"}'
+                        stderr = ""
+                    return Result()
+                raise AssertionError(f"Unexpected -cat path: {args[1]!r}")
+            raise AssertionError(f"Unexpected command in test: {args!r}")
+
+        def mock_is_hdfs(path):
+            return path.startswith("hdfs://")
+
+        monkeypatch.setattr(tsh, "_run_hdfs", mock_run_hdfs)
+        monkeypatch.setattr(tsh, "_is_hdfs", mock_is_hdfs)
+
+        # Should not raise
+        _validate_checkpoint_structure(checkpoint)
+
+    def test_hdfs_directory_rejected(self, monkeypatch):
+        """HDFS directory named '0' in offsets/ should be rejected."""
+        checkpoint = "hdfs://localhost:9000/testing/checkpoint"
+
+        # Mock HDFS -ls output for offsets/ showing a directory (starts with 'd')
+        hdfs_ls_offsets = """\
+drwxr-xr-x   - user supergroup          0 2026-11-22 10:00 hdfs://localhost:9000/testing/checkpoint/offsets/0
+"""
+        # Mock HDFS -ls output for commits/ showing a regular file (valid)
+        hdfs_ls_commits = """\
+-rw-r--r--   3 user supergroup       1234 2026-11-22 10:00 hdfs://localhost:9000/testing/checkpoint/commits/0
+"""
+
+        def mock_run_hdfs(args):
+            if args[0] == "-ls":
+                path = args[1]
+                expected_offsets = "hdfs://localhost:9000/testing/checkpoint/offsets"
+                expected_commits = "hdfs://localhost:9000/testing/checkpoint/commits"
+                if path == expected_offsets:
+                    class Result:
+                        returncode = 0
+                        stdout = hdfs_ls_offsets
+                        stderr = ""
+                    return Result()
+                elif path == expected_commits:
+                    class Result:
+                        returncode = 0
+                        stdout = hdfs_ls_commits
+                        stderr = ""
+                    return Result()
+                raise AssertionError(f"Unexpected -ls path in test: {path!r}")
+            if args[0] == "-test" and args[1] == "-d":
+                expected_paths = {
+                    "hdfs://localhost:9000/testing/checkpoint",
+                    "hdfs://localhost:9000/testing/checkpoint/offsets",
+                    "hdfs://localhost:9000/testing/checkpoint/commits",
+                }
+                if args[2] in expected_paths:
+                    class Result:
+                        returncode = 0
+                        stdout = ""
+                        stderr = ""
+                    return Result()
+                raise AssertionError(f"Unexpected -test -d path: {args[2]!r}")
+            if args[0] == "-test" and args[1] == "-f":
+                expected_meta = "hdfs://localhost:9000/testing/checkpoint/metadata"
+                if args[2] == expected_meta:
+                    class Result:
+                        returncode = 0
+                        stdout = ""
+                        stderr = ""
+                    return Result()
+                raise AssertionError(f"Unexpected -test -f path: {args[2]!r}")
+            if args[0] == "-cat":
+                expected_meta = "hdfs://localhost:9000/testing/checkpoint/metadata"
+                if args[1] == expected_meta:
+                    class Result:
+                        returncode = 0
+                        stdout = '{"id": "test-123"}'
+                        stderr = ""
+                    return Result()
+                raise AssertionError(f"Unexpected -cat path: {args[1]!r}")
+            raise AssertionError(f"Unexpected command in test: {args!r}")
+
+        def mock_is_hdfs(path):
+            return path.startswith("hdfs://")
+
+        monkeypatch.setattr(tsh, "_run_hdfs", mock_run_hdfs)
+        monkeypatch.setattr(tsh, "_is_hdfs", mock_is_hdfs)
+
+        with pytest.raises(RuntimeError, match="no valid batch log files"):
+            _validate_checkpoint_structure(checkpoint)
+
+    def test_hdfs_symlink_rejected(self, monkeypatch):
+        """HDFS symlink named '0' in commits/ should be rejected.
+
+        Uses a realistic HDFS -ls symlink listing line. The parser extracts
+        the entry path from parts[7] (not parts[-1]), so the basename is '0'.
+        The file_type is 'l' (symlink), so is_file=False. Rejection is due to
+        non-regular-file type, not due to non-numeric name.
+        """
+        checkpoint = "hdfs://localhost:9000/testing/checkpoint"
+
+        # Mock HDFS -ls output for offsets/ showing a regular file (valid)
+        hdfs_ls_offsets = """\
+-rw-r--r--   3 user supergroup       1234 2026-11-22 10:00 hdfs://localhost:9000/testing/checkpoint/offsets/0
+"""
+        # Mock HDFS -ls output for commits/ showing a symlink (starts with 'l')
+        # with realistic '-> target' syntax. parts[7] is the entry path.
+        hdfs_ls_commits = """\
+lrwxrwxrwx   - user supergroup         12 2026-11-22 10:00 hdfs://localhost:9000/testing/checkpoint/commits/0 -> /some/target
+"""
+
+        def mock_run_hdfs(args):
+            if args[0] == "-ls":
+                path = args[1]
+                expected_offsets = "hdfs://localhost:9000/testing/checkpoint/offsets"
+                expected_commits = "hdfs://localhost:9000/testing/checkpoint/commits"
+                if path == expected_offsets:
+                    class Result:
+                        returncode = 0
+                        stdout = hdfs_ls_offsets
+                        stderr = ""
+                    return Result()
+                elif path == expected_commits:
+                    class Result:
+                        returncode = 0
+                        stdout = hdfs_ls_commits
+                        stderr = ""
+                    return Result()
+                raise AssertionError(f"Unexpected -ls path in test: {path!r}")
+            if args[0] == "-test" and args[1] == "-d":
+                expected_paths = {
+                    "hdfs://localhost:9000/testing/checkpoint",
+                    "hdfs://localhost:9000/testing/checkpoint/offsets",
+                    "hdfs://localhost:9000/testing/checkpoint/commits",
+                }
+                if args[2] in expected_paths:
+                    class Result:
+                        returncode = 0
+                        stdout = ""
+                        stderr = ""
+                    return Result()
+                raise AssertionError(f"Unexpected -test -d path: {args[2]!r}")
+            if args[0] == "-test" and args[1] == "-f":
+                expected_meta = "hdfs://localhost:9000/testing/checkpoint/metadata"
+                if args[2] == expected_meta:
+                    class Result:
+                        returncode = 0
+                        stdout = ""
+                        stderr = ""
+                    return Result()
+                raise AssertionError(f"Unexpected -test -f path: {args[2]!r}")
+            if args[0] == "-cat":
+                expected_meta = "hdfs://localhost:9000/testing/checkpoint/metadata"
+                if args[1] == expected_meta:
+                    class Result:
+                        returncode = 0
+                        stdout = '{"id": "test-123"}'
+                        stderr = ""
+                    return Result()
+                raise AssertionError(f"Unexpected -cat path: {args[1]!r}")
+            raise AssertionError(f"Unexpected command in test: {args!r}")
+
+        def mock_is_hdfs(path):
+            return path.startswith("hdfs://")
+
+        monkeypatch.setattr(tsh, "_run_hdfs", mock_run_hdfs)
+        monkeypatch.setattr(tsh, "_is_hdfs", mock_is_hdfs)
+
+        # Assert the parser directly: symlink entry name is '0' and is_file is False
+        commits_path = "hdfs://localhost:9000/testing/checkpoint/commits"
+        entries = _list_dir_entries(commits_path)
+        assert ("0", False) in entries, f"Expected ('0', False) in entries, got {entries}"
+
+        with pytest.raises(RuntimeError, match="no valid batch log files"):
+            _validate_checkpoint_structure(checkpoint)
 
 
 # =============================================================================

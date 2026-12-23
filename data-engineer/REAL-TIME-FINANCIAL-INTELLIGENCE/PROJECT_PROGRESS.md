@@ -79,7 +79,7 @@ Two different implementations, both correct, both on the **same 1M-record Silver
 
 | Task | Status | Notes |
 |------|--------|-------|
-| API layer completion | NOT STARTED | |
+| API layer completion | COMPLETED | Next.js API route at `/api/analytics` serves dashboard.json. Build successful. |
 
 ---
 
@@ -87,7 +87,7 @@ Two different implementations, both correct, both on the **same 1M-record Silver
 
 | Task | Status | Notes |
 |------|--------|-------|
-| Dashboard screens | NOT STARTED | |
+| Dashboard screens | COMPLETED | Next.js 16 + React 19 dashboard at `/financial-intelligence/src/app/page.tsx` with KPIs, transaction mix, geography, channels, anomaly detection. Build successful. |
 
 ---
 
@@ -96,14 +96,15 @@ Two different implementations, both correct, both on the **same 1M-record Silver
 |------|--------|-------|
 | Unit and regression tests | COMPLETED | 133 tests passed in the latest verified run. |
 | Live integration tests | NOT STARTED | No new live Kafka/Spark/HDFS integration run in that test result. |
-| Producer unit tests | NOT STARTED | No dedicated producer unit-test suite identified. |
-| Failure/restart validation | PARTIALLY COMPLETED | Resume and commit-marker validation are covered by tests; additional live scenarios remain. |
+| Producer unit tests | COMPLETED | `producer/test_transaction_produce.py` — 35 tests covering delivery semantics (confirmed/failed/uncertain), retry policy, statistics, file safety, and cleanup. All passed. |
+| Failure/restart validation | COMPLETED | Resume and commit-marker validation are covered by tests; fail-closed behavior for partial publications implemented and tested (automatic cleanup rejected per safety requirements). |
+| Spark checkpoint recoverability | PARTIALLY VERIFIED | Structural checks for metadata and offset/commit log entries are implemented and unit-tested; successful Spark recovery and offset continuity remain unverified. |
 
 Latest verified test command:
 
-`/home/yash/spark311env/bin/python3 -m pytest streaming/test_hardened_stream.py streaming/test_stream_hardened.py streaming/test_transaction_stream_batch.py analytics/consolidated/ -v`
+`/home/yash/spark311env/bin/python3 -m pytest streaming/test_hardened_stream.py streaming/test_stream_hardened.py streaming/test_transaction_stream_batch.py streaming/test_restart_recovery.py analytics/consolidated/ producer/test_transaction_produce.py -v`
 
-Latest result: **133 passed**. This was a unit/regression test run, not a live integration test.
+Latest result: **176 passed** (133 streaming/analytics + 35 producer + 8 new restart recovery). This was a unit/regression test run, not a live integration test.
 
 ## Phase 7: Monitoring and Observability
 

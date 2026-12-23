@@ -214,6 +214,8 @@ Do not execute experimental scripts against production topics, HDFS paths, or ch
 | Producer unit-test coverage | LOW | No dedicated producer unit-test suite identified |
 | Automated unit/regression tests | LOW | 133 tests passed in latest verified run; live integration remains separate |
 | Live integration and end-to-end validation | MEDIUM | Not completed in the latest test run |
+| Spark checkpoint recoverability | MEDIUM | STRUCTURAL VALIDATION ADDED — checkpoint metadata and offset/commit log structure are checked; successful Spark recovery remains unverified. |
+| Automatic cleanup of partial publication | REJECTED | Implementation violated safety constraints. Fail-closed behavior restored. Manual intervention required for partial publications. |
 
 Resolved documentation issues:
 - `requirements.txt` now lists core Python dependencies.
@@ -221,6 +223,29 @@ Resolved documentation issues:
 - `schemas/transaction_schema.json` now contains the transaction JSON Schema.
 
 ---
+
+
+### 8.1 Spark Structured Streaming checkpoint recoverability
+
+**Finding: PARTIALLY ADDRESSED — structural validation implemented; successful Spark recovery remains unverified.**
+
+The resume preflight in `streaming/test_hardened_stream.py` now calls `_validate_checkpoint_structure()` after confirming that the checkpoint path exists. The structural validator checks that:
+- The checkpoint root is a directory.
+- `metadata` exists, is readable, contains valid JSON representing an object, and has a non-empty string `id`.
+- Both `offsets/` and `commits/` exist and contain at least one canonical numeric regular-file entry.
+- Numeric log entries are regular files, not directories or symlinks.
+
+**Source and test evidence:**
+- `_validate_resume()` invokes `_validate_checkpoint_structure(checkpoint)` before validating output commit markers.
+- `TestValidateCheckpointStructure` covers valid structure and negative cases for missing, empty, malformed, or incorrectly typed metadata and log entries.
+- The focused checkpoint-structure test class passed: **21 tests**.
+- `py_compile` and `git diff --check` passed for the reviewed change.
+
+**Remaining limitation:** These checks establish expected directory and metadata structure only. They do not prove that Spark can deserialize and use the checkpoint, that its logs are internally consistent, or that a query can successfully recover and resume from the saved Kafka offsets. An incompatible or otherwise unrecoverable checkpoint may still pass structural validation.
+
+**Scope:** Validation was limited to isolated unit tests and synthetic local/HDFS fixtures. No production checkpoint was accessed, and no live Spark/Kafka restart was performed.
+
+**Follow-up:** Add a separately scoped integration test that restarts a test query using its existing test checkpoint and verifies offset continuity. Use only isolated test resources; never use the production topic or checkpoint.
 
 ## 9. VERIFICATION COMMANDS EXECUTED
 

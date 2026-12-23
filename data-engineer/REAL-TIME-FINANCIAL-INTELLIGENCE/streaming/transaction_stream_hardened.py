@@ -368,6 +368,17 @@ def _write_commit_marker(batch_id: int, manifest: dict, spark):
     logger.info(f"Commit marker published for batch {batch_id}")
 
 
+def get_silver_columns(all_columns):
+    """
+    Return Silver layer columns by excluding internal/processing columns.
+
+    Excludes: 'record' (raw JSON struct), 'error_reason' (validation),
+    'batch_id' (encoded in Hive partition path, not physical column).
+    """
+    excluded = {"record", "error_reason", "batch_id"}
+    return [c for c in all_columns if c not in excluded]
+
+
 class TransactionStreamProcessor:
     def __init__(self):
         self.spark = None
@@ -490,8 +501,7 @@ class TransactionStreamProcessor:
             raise RuntimeError(
                 f"Refusing to process batch {batch_id}: final output layer exists "
                 f"without a commit marker (partial publication). Existing paths: "
-                f"{existing}. Preserving existing data; no automatic recovery is "
-                f"implemented. A retry must succeed before this batch is counted."
+                f"{existing}. Manual intervention required."
             )
 
         # Reserve a unique sibling staging path for every layer. Spark writes
@@ -559,7 +569,7 @@ class TransactionStreamProcessor:
         ).write.mode("errorifexists").parquet(staging_paths["bronze"])
 
         # Write Silver (valid records) directly into staging.
-        silver_cols = [c for c in valid_batch.columns if c not in ("record", "error_reason")]
+        silver_cols = get_silver_columns(valid_batch.columns)
         valid_batch.select(*silver_cols).write.mode("errorifexists").parquet(staging_paths["silver"])
 
         # Write Quarantine (invalid records with reasons) directly into staging.
@@ -687,10 +697,13 @@ class TransactionStreamProcessor:
     def _shutdown(self):
         """Graceful shutdown."""
         logger.info("Shutting down...")
-        if self.query and self.query.isActive:
-            self.query.stop()
-        if self.spark:
-            self.spark.stop()
+        try:
+            if self.query and self.query.isActive:
+                self.query.stop()
+                self.query.awaitTermination()
+        finally:
+            if self.spark:
+                self.spark.stop()
         logger.info(
             f"Final stats: total={self.batch_stats['total']:,} "
             f"valid={self.batch_stats['valid']:,} "
