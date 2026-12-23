@@ -213,8 +213,8 @@ Do not execute experimental scripts against production topics, HDFS paths, or ch
 | Producer test utility safety | MEDIUM | `send_test_file.py` needs topic isolation, rate limiting, and validation |
 | Producer unit-test coverage | LOW | 80 tests passed across `producer/test_transaction_producer_delivery.py` (35), `producer/test_transaction_producer_validation.py` (38), and `producer/test_send_test_file.py` (7) |
 | Automated unit/regression tests | LOW | 222 tests passed in latest verified run (analytics 48, streaming 94, producer 80) against real PySpark 3.5.6; live integration remains separate |
-| Live integration and end-to-end validation | MEDIUM | Not completed in the latest test run |
-| Spark checkpoint recoverability | MEDIUM | STRUCTURAL VALIDATION ADDED — checkpoint metadata and offset/commit log structure are checked; successful Spark recovery remains unverified. |
+| Live integration and end-to-end validation | LOW-MEDIUM | Isolated 2-batch checkpoint recovery & idle restart verified on 2026-12-23 (see §13); full production-scale E2E remains separate |
+| Spark checkpoint recoverability | MEDIUM | ISOLATED GRACEFUL-RESTART VERIFIED (2026-12-23) — structural checks + live 3-run `TEST_RESUME=1` recovery, offset continuity, disjoint silver IDs, and idle restart verified on isolated topic (see §8.1 & §13). Mid-batch crash (`SIGKILL`) recovery and production checkpoint recoverability remain unverified. |
 | Automatic cleanup of partial publication | REJECTED | Implementation violated safety constraints. Fail-closed behavior restored. Manual intervention required for partial publications. |
 
 Resolved documentation issues:
@@ -227,25 +227,32 @@ Resolved documentation issues:
 
 ### 8.1 Spark Structured Streaming checkpoint recoverability
 
-**Finding: PARTIALLY ADDRESSED — structural validation implemented; successful Spark recovery remains unverified.**
+**Finding: PARTIALLY ADDRESSED — structural validation and isolated graceful-restart (`SIGTERM`) recovery verified; crash (`SIGKILL`) and production checkpoint recovery remain unverified.**
 
-The resume preflight in `streaming/run_hardened_stream.py` now calls `_validate_checkpoint_structure()` after confirming that the checkpoint path exists. The structural validator checks that:
+The resume preflight in `streaming/run_hardened_stream.py` calls `_validate_checkpoint_structure()` after confirming that the checkpoint path exists. The structural validator checks that:
 - The checkpoint root is a directory.
 - `metadata` exists, is readable, contains valid JSON representing an object, and has a non-empty string `id`.
 - Both `offsets/` and `commits/` exist and contain at least one canonical numeric regular-file entry.
 - Numeric log entries are regular files, not directories or symlinks.
 
-**Source and test evidence:**
+**Unit-test evidence:**
 - `_validate_resume()` invokes `_validate_checkpoint_structure(checkpoint)` before validating output commit markers.
-- `TestValidateCheckpointStructure` covers valid structure and negative cases for missing, empty, malformed, or incorrectly typed metadata and log entries.
-- The focused checkpoint-structure test class passed: **21 tests**.
+- `TestValidateCheckpointStructure` covers valid structure and negative cases for missing, empty, malformed, or incorrectly typed metadata and log entries (**21 tests** passed).
 - `py_compile` and `git diff --check` passed for the reviewed change.
 
-**Remaining limitation:** These checks establish expected directory and metadata structure only. They do not prove that Spark can deserialize and use the checkpoint, that its logs are internally consistent, or that a query can successfully recover and resume from the saved Kafka offsets. An incompatible or otherwise unrecoverable checkpoint may still pass structural validation.
+**Live isolated integration evidence (2026-12-23 — see §13):**
+- Executed against isolated topic `transactions-iso-ckpt-20261223-154514` (3 partitions) and HDFS base `hdfs://localhost:9000/financial-intelligence/testing/ckpt-recovery-20261223-154514`.
+- **Run 0 (clean start, `TEST_RESUME` unset):** committed `batch_id=0` (`offsets/0` = `{"0": 6, "1": 3, "2": 3}`, bronze=12, silver=10, quarantine=2), then stopped via `SIGTERM` (exit 143).
+- **Run 1 (`TEST_RESUME=1`, same checkpoint):** `_validate_resume()` passed (`batch_ids=[0]`), resumed from `offsets/0`, committed `batch_id=1` (`offsets/1` = `{"0": 10, "1": 4, "2": 6}`, deltas `{"0": 4, "1": 1, "2": 3}`, bronze=8, silver=8, quarantine=0). Silver `event_id` parity matched `batch0.jsonl` (10/10) and `batch1.jsonl` (8/8) with zero overlap (18/18 unique).
+- **Run 2 (idle `TEST_RESUME=1`, no new messages):** `_validate_resume()` passed (`batch_ids=[0, 1]`). Three consecutive 30s monitor polls kept `startOffset == endOffset == {"2": 6, "1": 4, "0": 10}` with `numInputRows=0`; no `batch_id=2` directory, offset, commit, or manifest was created.
 
-**Scope:** Validation was limited to isolated unit tests and synthetic local/HDFS fixtures. No production checkpoint was accessed, and no live Spark/Kafka restart was performed.
+**Remaining limitations:**
+- Does **not** verify mid-batch `SIGKILL` / ungraceful crash recovery during staging or rename, or manual recovery of partial publications.
+- Does **not** verify checkpoint compatibility across Spark or schema upgrades.
+- Does **not** verify recoverability of the untouched production checkpoint (`/financial-intelligence/million_run/checkpoints/transactions/`).
+- On `SIGTERM` (exit 143), the JVM terminated before the Python loop logged `Shutting down`/`Final stats`, and micro-batches took ~185–201s in `local[2]` WSL against a 10s trigger interval (no data loss or leftover `.staging.` directories occurred).
 
-**Follow-up:** Add a separately scoped integration test that restarts a test query using its existing test checkpoint and verifies offset continuity. Use only isolated test resources; never use the production topic or checkpoint.
+**Follow-up:** Keep mid-batch crash recovery and production checkpoint drills separately scoped; never test destructive recovery against production topics, HDFS paths, or checkpoints.
 
 ## 9. VERIFICATION COMMANDS EXECUTED
 
@@ -353,3 +360,33 @@ to "fix."
 **Dashboard status:** The dashboard JSON reads `anomalies_v3` via
 `export_dashboard_data.py` and is current and correct — its 181 is the
 customer-grain count.
+
+---
+
+## 13. ISOLATED CHECKPOINT RECOVERY INTEGRATION TEST — 2026-12-23
+
+This section records the live isolated checkpoint-recovery test executed on
+2026-12-23 via `spark-submit --master local[2]` invoking
+`streaming/run_hardened_stream.py` with the pinned Spark 3.5.6 Kafka connector
+JARs. (Invoked directly because `streaming/run_hardened_stream.sh:37` still
+referenced `test_hardened_stream.py` at run time; patched afterward.)
+
+**Isolation & resources:**
+- Kafka topic: `transactions-iso-ckpt-20261223-154514` (3 partitions, RF=1)
+- HDFS base: `hdfs://localhost:9000/financial-intelligence/testing/ckpt-recovery-20261223-154514`
+- Checkpoint: `.../checkpoints/transactions` (metadata ID `15b4ba72-d263-4a98-8e03-83a0c7276e0e`)
+- Existing `transactions` topic, `/financial-intelligence/million_run` data and checkpoint, and earlier `/financial-intelligence/testing/` directories (`run-20261105-162914`, `restart-20261106-141500`) were untouched.
+
+**Run-by-run verification:**
+
+| Run | Mode | Offsets (p0 / p1 / p2) | Bronze | Silver | Quarantine | Outcome |
+|-----|------|------------------------|--------|--------|------------|---------|
+| Run 0 | Clean (`TEST_RESUME` unset) | `6 / 3 / 3` (total 12) | 12 | 10 | 2 | Committed `batch_id=0`; stopped via `SIGTERM` (exit 143) |
+| Run 1 | Resume (`TEST_RESUME=1`) | `10 / 4 / 6` (+4 / +1 / +3 = +8) | 8 | 8 | 0 | `_validate_resume` passed (`[0]`); committed `batch_id=1`; stopped via `SIGTERM` (exit 143) |
+| Run 2 | Idle resume (`TEST_RESUME=1`) | `10 / 4 / 6` (0 new rows) | — | — | — | `_validate_resume` passed (`[0, 1]`); 3 polls at `numInputRows=0`; no `batch_id=2` created |
+
+**Data & layout verification:**
+- `batch_id=0` quarantine captured both injected bad messages: `not-valid-json` (p0 offset 4) and `txn-bad-001` with `amount=-50.0` (p0 offset 5).
+- Silver `batch_id=0` matched `batch0.jsonl` exactly (10/10 unique); silver `batch_id=1` matched `batch1.jsonl` exactly (8/8 unique); cross-batch overlap was empty (`set()`, 18/18 unique combined).
+- HDFS `bronze/transactions`, `silver/transactions`, `quarantine/transactions`, `commits`, `checkpoints/transactions/offsets`, and `checkpoints/transactions/commits` contain only batches `0` and `1` with `_SUCCESS` markers and no leftover `.staging.` directories.
+- Both active runs completed cleanly despite `WARN DataSource: All paths were ignored` on the three `.staging.attempt-*` directories before publication, and batch durations were `200.67s` (batch 0) and `185.21s` (batch 1) against the 10s trigger interval.

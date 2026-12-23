@@ -95,16 +95,18 @@ Two different implementations, both correct, both on the **same 1M-record Silver
 | Task | Status | Notes |
 |------|--------|-------|
 | Unit and regression tests | COMPLETED | 222 tests passed in the latest verified run (48 analytics, 94 streaming, 80 producer) against real PySpark 3.5.6. |
-| Live integration tests | NOT STARTED | No new live Kafka/Spark/HDFS integration run in that test result. |
+| Live integration tests | COMPLETED (ISOLATED) | 2026-12-23: isolated 3-run Kafka/Spark/HDFS checkpoint-recovery test (`transactions-iso-ckpt-20261223-154514`) passed (`batch_id=0` clean, `batch_id=1` resumed, idle `TEST_RESUME=1` with 0 duplicate batches). Production-scale E2E remains separate. |
 | Producer unit tests | COMPLETED | 80 tests passed across `producer/test_transaction_producer_delivery.py` (35), `producer/test_transaction_producer_validation.py` (38), and `producer/test_send_test_file.py` (7), covering delivery semantics (confirmed/failed/uncertain), retry policy, validation, file safety, and cleanup. |
 | Failure/restart validation | COMPLETED | Resume and commit-marker validation are covered by tests; fail-closed behavior for partial publications implemented and tested (automatic cleanup rejected per safety requirements). |
-| Spark checkpoint recoverability | PARTIALLY VERIFIED | Structural checks for metadata and offset/commit log entries are implemented and unit-tested; successful Spark recovery and offset continuity remain unverified. |
+| Spark checkpoint recoverability | PARTIALLY VERIFIED | Structural checks + isolated graceful-stop (`SIGTERM`) recovery, offset continuity, disjoint silver IDs (18/18), and idle `TEST_RESUME=1` restart verified on 2026-12-23 (see `AUDIT_REPORT.md` §8.1 & §13). Mid-batch `SIGKILL` recovery and production checkpoint recoverability remain unverified. |
 
 Latest verified test command:
 
 `/home/yash/spark311env/bin/python -m pytest -v`
 
-Latest result: **222 passed** (48 analytics, 94 streaming, 80 producer). This was a unit/regression test run against real PySpark 3.5.6, not a live integration test.
+Latest unit/regression result: **222 passed** (48 analytics, 94 streaming, 80 producer) against real PySpark 3.5.6.
+
+Latest isolated live integration test (2026-12-23): **PASSED** for graceful `SIGTERM` checkpoint recovery (`transactions-iso-ckpt-20261223-154514`, batches `0` and `1` + idle `TEST_RESUME=1` restart; see `AUDIT_REPORT.md` §13). Production checkpoint and mid-batch `SIGKILL` crash recovery were not tested.
 
 ## Phase 7: Monitoring and Observability
 

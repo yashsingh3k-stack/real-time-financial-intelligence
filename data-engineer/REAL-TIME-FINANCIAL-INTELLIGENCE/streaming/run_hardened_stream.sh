@@ -34,4 +34,4 @@ cd "$PROJECT_ROOT"
 exec /home/yash/spark311env/bin/spark-submit \
     --master local[2] \
     --jars "$JARS_PATH" \
-    "$SCRIPT_DIR/test_hardened_stream.py" "$@"
+    "$SCRIPT_DIR/run_hardened_stream.py" "$@"
